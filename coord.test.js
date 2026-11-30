@@ -13,6 +13,8 @@ process.env.AIRCONTROL_DISABLE_LISTENER = '1';
 // `disk --prune` scans real /tmp by default; no test may ever reach it.
 process.env.AIRCONTROL_SESSION_TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-sesstmp-'));
 process.env.AIRCONTROL_BUILD_TMP_ROOTS = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-buildtmp-'));
+process.env.AIRCONTROL_RENDER_ROOTS = '';
+process.env.AIRCONTROL_XCTEST_DEVICES = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-xctest-'));
 
 const C = require('./coord.js');
 
@@ -4009,13 +4011,140 @@ test('idleWorktrees reports only clean, pushed, idle worktrees with no live sess
   assert.ok(got[0].idleDays >= 9);
 });
 
-test('disk reports an idle worktree but --prune never removes it', () => {
+test('disk lists a lossless idle worktree and --prune removes only that one', () => {
   freshDataDir();
   const { main, wt } = repoWithWorktrees();
   const dd = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-ddwt-'));
-  const out = captureStdout(() => C.cmdDisk({ prune: true }, Date.now(), { root: dd, repos: [path.join(main, '.git')] }));
-  assert.match(out, new RegExp(`idle worktree\\t.*\\t${wt.pushed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\t\\(b-pushed, clean and pushed`));
-  assert.ok(fs.existsSync(wt.pushed));
+  const deps = { root: dd, sessionTmp: dd, buildRoots: [], repos: [path.join(main, '.git')], liveCwds: [path.join(wt.live, 'src')], testDevices: null };
+  const listed = captureStdout(() => C.cmdDisk({}, Date.now(), deps));
+  assert.match(listed, /idle worktree\t.*-pushed\t\(b-pushed, clean and pushed/);
+  assert.ok(fs.existsSync(wt.pushed), 'listing alone must not remove');
+  const out = captureStdout(() => C.cmdDisk({ prune: true }, Date.now(), deps));
+  assert.match(out, /removed\t.*-pushed\t\(idle worktree: b-pushed/);
+  assert.ok(!fs.existsSync(wt.pushed));
+  for (const name of ['unpushed', 'dirty', 'live', 'recent']) assert.ok(fs.existsSync(wt[name]), `${name} must stay`);
+  const branches = execFileSync('git', ['branch', '--list', 'b-pushed'], { cwd: main, encoding: 'utf8' });
+  assert.match(branches, /b-pushed/, 'the branch outlives its worktree');
+});
+
+test('a worktree that gained an untracked file after the scan is refused, not forced', () => {
+  freshDataDir();
+  const { main, wt } = repoWithWorktrees();
+  const dd = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-ddwtr-'));
+  const real = (file, a) => { try { return execFileSync(file, a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return null; } };
+  const run = (file, a) => {
+    if (file === 'git' && a.includes('remove')) fs.writeFileSync(path.join(wt.pushed, 'late.txt'), 'x');
+    return real(file, a);
+  };
+  const out = captureStdout(() => C.cmdDisk({ prune: true }, Date.now(), { root: dd, sessionTmp: dd, buildRoots: [], repos: [path.join(main, '.git')], liveCwds: [], testDevices: null, run }));
+  assert.match(out, /failed\t.*-pushed\tgit worktree remove refused/);
+  assert.ok(fs.existsSync(path.join(wt.pushed, 'late.txt')));
+});
+
+test('staleRenderFrames takes idle frame folders and leaves sources, videos and fresh renders', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-render-'));
+  const now = Date.now();
+  fakeTree(path.join(root, 'promo'), ['frames-final-60/0001.png', 'frames/0001.png', 'out/promo.mp4', 'scene.js', 'frameset/a.png', 'node_modules/frames/x']);
+  fakeTree(path.join(root, 'demo'), ['frames-draft-30/0001.png']);
+  fakeTree(path.join(root, 'held'), ['frames-final-60/0001.png']);
+  ageTree(root, now - 5 * 86400e3);
+  fs.utimesSync(path.join(root, 'demo', 'frames-draft-30', '0001.png'), new Date(now), new Date(now));
+  const busy = { claimed: [], roots: [path.join(root, 'held')] };
+  const got = C.staleRenderFrames([root], busy, now, 3 * 86400e3).map((s) => path.relative(root, s.dir)).sort();
+  assert.deepEqual(got, ['promo/frames', 'promo/frames-final-60']);
+});
+
+test('disk --prune deletes idle render frames and reports the df delta', () => {
+  freshDataDir();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-renderp-'));
+  const dd = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-ddr-'));
+  const now = Date.now();
+  fakeTree(path.join(root, 'promo'), ['frames-final-60/0001.png', 'out/promo.mp4']);
+  ageTree(root, now - 5 * 86400e3);
+  const out = captureStdout(() => C.cmdDisk({ prune: true }, now, { root: dd, sessionTmp: dd, buildRoots: [], repos: [], renderRoots: [root], liveCwds: [], testDevices: null }));
+  assert.match(out, /removed\t.*frames-final-60\t\(render frames, idle\)/);
+  assert.match(out, /reclaimed \(df\): \d+\.\d GB, now \d+\.\d GB free/);
+  assert.ok(!fs.existsSync(path.join(root, 'promo', 'frames-final-60')));
+  assert.ok(fs.existsSync(path.join(root, 'promo', 'out', 'promo.mp4')));
+});
+
+test('--pressure shrinks idle windows but never widens a shorter configured one', () => {
+  freshDataDir();
+  const normal = C.diskThresholds();
+  assert.equal(normal.worktreeBuildIdleMs, 6 * 3600e3);
+  assert.equal(normal.worktreeIdleMs, 24 * 3600e3);
+  const tight = C.diskThresholds(true);
+  assert.equal(tight.worktreeBuildIdleMs, 3600e3);
+  assert.equal(tight.buildIdleMs, 2 * 3600e3);
+  assert.equal(tight.sessionIdleMs, 15 * 60e3);
+  assert.equal(tight.worktreeIdleMs, normal.worktreeIdleMs, 'worktree removal keeps its full window');
+  fs.mkdirSync(process.env.AIRCONTROL_DIR, { recursive: true });
+  fs.writeFileSync(path.join(process.env.AIRCONTROL_DIR, 'config.json'), JSON.stringify({ disk: { buildIdleMs: 60e3, renderIdleMs: 5 } }));
+  assert.equal(C.diskThresholds(true).buildIdleMs, 60e3);
+  assert.equal(C.diskThresholds().renderIdleMs, 5);
+  fs.rmSync(path.join(process.env.AIRCONTROL_DIR, 'config.json'));
+});
+
+test('staleSessionTmp keeps as many recent sessions as processes are running in the project', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-slive-'));
+  const transcripts = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-strans-'));
+  const now = Date.now();
+  const slug = C.projectSlug('/Users/x/my.proj');
+  assert.equal(slug, '-Users-x-my-proj');
+  for (const id of ['old-ended', 'parked-live', 'other']) fakeTree(path.join(root, slug, id));
+  fakeTree(path.join(root, '-Users-x-quiet', 'gone'));
+  ageTree(root, now - 48 * 3600e3);
+  fs.mkdirSync(path.join(transcripts, slug), { recursive: true });
+  const stamp = (id, hoursAgo) => {
+    const f = path.join(transcripts, slug, `${id}.jsonl`);
+    fs.writeFileSync(f, '');
+    fs.utimesSync(f, new Date(now - hoursAgo * 3600e3), new Date(now - hoursAgo * 3600e3));
+  };
+  stamp('old-ended', 40); stamp('parked-live', 30); stamp('other', 35);
+  const names = (live) => C.staleSessionTmp(root, new Set(), now, 3600e3, live).map((s) => path.basename(s.dir)).sort();
+  assert.deepEqual(names(null), ['gone', 'old-ended', 'other', 'parked-live']);
+  assert.deepEqual(names({ cwds: ['/Users/x/my.proj'], transcripts }), ['gone', 'old-ended', 'other']);
+  assert.deepEqual(names({ cwds: ['/Users/x/my.proj', '/Users/x/my.proj'], transcripts }), ['gone', 'old-ended']);
+});
+
+test('liveProcessCwds reads lsof name lines and drops the root', () => {
+  const run = () => 'p12\nfcwd\nn/\np13\nfcwd\nn/Users/x/proj\n';
+  assert.deepEqual(C.liveProcessCwds(run), ['/Users/x/proj']);
+  assert.equal(C.liveProcessCwds(() => null), null);
+  assert.deepEqual(C.liveProcessCwds(() => ''), []);
+});
+
+test('disk --prune removes nothing when running sessions cannot be listed', () => {
+  freshDataDir();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-ddnolsof-'));
+  fakeDerivedData(root, 'App-gone', '/nonexistent/wt-gone/App.xcodeproj');
+  const before = process.exitCode;
+  const out = captureStdout(() => C.cmdDisk({ prune: true }, Date.now(), { root, run: () => null }));
+  process.exitCode = before;
+  assert.match(out, /failed\tcannot list running sessions/);
+  assert.ok(fs.existsSync(path.join(root, 'App-gone')));
+});
+
+test('pruneTestDevices deletes clones only when none is booted', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-xct-'));
+  assert.equal(C.pruneTestDevices(dir, () => { throw new Error('must not run'); }), null);
+  fs.mkdirSync(path.join(dir, 'B4145617-0E10-4F24-B999-E1B4FCD1DB43'));
+  fs.writeFileSync(path.join(dir, 'device_set.plist'), '');
+  const calls = [];
+  const idleRun = (file, a) => { calls.push(a.join(' ')); return a.includes('list') ? '== Devices ==\n' : ''; };
+  assert.deepEqual(C.pruneTestDevices(dir, idleRun), { count: 1, removed: true });
+  assert.ok(calls.some((c) => c.endsWith('delete all')));
+  const busyCalls = [];
+  const busyRun = (file, a) => { busyCalls.push(a.join(' ')); return '    Clone 1 (B4145617) (Booted)\n'; };
+  assert.deepEqual(C.pruneTestDevices(dir, busyRun), { count: 1, removed: false });
+  assert.ok(!busyCalls.some((c) => c.includes('delete')));
+  assert.deepEqual(C.pruneTestDevices(dir, () => null), { count: 1, removed: false });
+});
+
+test('reposUnder finds checkouts beneath a root without descending into them', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-repos-'));
+  for (const d of ['apps/one/.git', 'apps/one/vendor/inner/.git', 'two/.git', 'a/b/c/d/deep/.git', 'node_modules/pkg/.git']) fs.mkdirSync(path.join(root, d), { recursive: true });
+  assert.deepEqual(C.reposUnder([root]).map((r) => path.relative(root, r)).sort(), ['apps/one', 'two']);
 });
 
 function worktreeWithBuildOutput() {

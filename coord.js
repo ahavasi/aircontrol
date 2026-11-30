@@ -40,7 +40,7 @@ const SCAN_PRUNE_DIRS = new Set([
   'node_modules', 'DerivedData', 'Pods', '.build', 'build', 'dist',
   '.next', '.cache', 'vendor',
 ]);
-const BOOLEAN_ARGS = new Set(['repair', 'extra', 'mine', 'json', 'idle', 'assignable', 'others', 'global', 'dry-run', 'no-mirror-global', 'shutdown', 'keep-booted', 'no-erase', 'notes', 'prune', 'codex', 'claude']);
+const BOOLEAN_ARGS = new Set(['repair', 'extra', 'mine', 'json', 'idle', 'assignable', 'others', 'global', 'dry-run', 'no-mirror-global', 'shutdown', 'keep-booted', 'no-erase', 'notes', 'prune', 'pressure', 'codex', 'claude']);
 // Resources compared only within one repo; everything else (sim:*, deploy:*, …)
 // is machine-global contention.
 const REPO_SCOPED_RESOURCES = new Set(['stash']);
@@ -3891,22 +3891,26 @@ function cmdWorktrees(args, nowMs) {
 // leaves its own multi-GB folder behind after the worktree is deleted, and Xcode never
 // collects it. With several sessions cutting worktrees these fill a disk within a day, and
 // a full disk takes every session down at once: no tool can even create its temp dir.
-const DISK_DEFAULTS = { minFreeBytes: 20e9, minFreeRatio: 0.10, sessionIdleMs: 60 * 60 * 1000, buildIdleMs: 24 * 60 * 60 * 1000, looseFileIdleMs: 7 * 24 * 60 * 60 * 1000, worktreeIdleMs: 7 * 24 * 60 * 60 * 1000, worktreeBuildIdleMs: 6 * 60 * 60 * 1000 };
+const DISK_DEFAULTS = { minFreeBytes: 20e9, minFreeRatio: 0.10, sessionIdleMs: 60 * 60 * 1000, buildIdleMs: 24 * 60 * 60 * 1000, looseFileIdleMs: 7 * 24 * 60 * 60 * 1000, worktreeIdleMs: 24 * 60 * 60 * 1000, worktreeBuildIdleMs: 6 * 60 * 60 * 1000, renderIdleMs: 3 * 24 * 60 * 60 * 1000 };
 
-function diskThresholds() {
+// What `--pressure` shrinks the idle windows to. A window already shorter stays as it is.
+const DISK_PRESSURE = { sessionIdleMs: 15 * 60 * 1000, buildIdleMs: 2 * 60 * 60 * 1000, worktreeBuildIdleMs: 60 * 60 * 1000 };
+
+function diskConfig() {
+  try { return (JSON.parse(fs.readFileSync(configFile(), 'utf8')) || {}).disk || {}; } catch { return {}; }
+}
+
+function diskThresholds(pressure = false) {
   const out = { ...DISK_DEFAULTS };
-  try {
-    const cfg = JSON.parse(fs.readFileSync(configFile(), 'utf8'));
-    const d = (cfg && cfg.disk) || {};
-    if (Number.isFinite(d.minFreeBytes) && d.minFreeBytes >= 0) out.minFreeBytes = d.minFreeBytes;
-    if (Number.isFinite(d.minFreeRatio) && d.minFreeRatio >= 0) out.minFreeRatio = d.minFreeRatio;
-    if (Number.isFinite(d.sessionIdleMs) && d.sessionIdleMs >= 0) out.sessionIdleMs = d.sessionIdleMs;
-    if (Number.isFinite(d.buildIdleMs) && d.buildIdleMs >= 0) out.buildIdleMs = d.buildIdleMs;
-    if (Number.isFinite(d.looseFileIdleMs) && d.looseFileIdleMs >= 0) out.looseFileIdleMs = d.looseFileIdleMs;
-    if (Number.isFinite(d.worktreeIdleMs) && d.worktreeIdleMs >= 0) out.worktreeIdleMs = d.worktreeIdleMs;
-    if (Number.isFinite(d.worktreeBuildIdleMs) && d.worktreeBuildIdleMs >= 0) out.worktreeBuildIdleMs = d.worktreeBuildIdleMs;
-  } catch {}
+  const d = diskConfig();
+  for (const k of Object.keys(DISK_DEFAULTS)) if (Number.isFinite(d[k]) && d[k] >= 0) out[k] = d[k];
+  if (pressure) for (const [k, v] of Object.entries(DISK_PRESSURE)) out[k] = Math.min(out[k], v);
   return out;
+}
+
+function diskPathList(key, fallback) {
+  const v = diskConfig()[key];
+  return (Array.isArray(v) ? v.filter((p) => typeof p === 'string' && p) : fallback).map(expandUser);
 }
 
 function derivedDataRoot() {
@@ -4003,19 +4007,53 @@ function touchedSince(dir, sinceMs) {
   return false;
 }
 
+/// Working directories of running agent and build processes. Session records only exist while
+/// the hooks are installed, and an agent that never registered still owns its files, so this
+/// is the liveness signal that needs nothing from the session itself.
+function liveProcessCwds(run = lsofCwds) {
+  const out = run('lsof', ['-a', '-d', 'cwd', '-c', 'claude', '-c', 'codex', '-c', 'xcodebuild', '-Fn']);
+  if (out === null || out === undefined) return null;
+  return out.split('\n').filter((l) => l.startsWith('n/') && l.length > 2).map((l) => l.slice(1));
+}
+
+// lsof exits 1 whenever one of the names matches no process, with the rest still on stdout,
+// so the exit code cannot be the failure signal here. Null means lsof itself did not run.
+function lsofCwds(file, args) {
+  const r = spawnSync(file, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  return r.error || typeof r.stdout !== 'string' ? null : r.stdout;
+}
+
+/// Claude Code's project slug for a directory, as used under /tmp/claude-<uid> and ~/.claude/projects.
+function projectSlug(dir) { return dir.replace(/[^A-Za-z0-9]/g, '-'); }
+
+/// Session ids under one project slug that a running process most likely owns. A process
+/// exposes its cwd, not its session id, so with N processes rooted in the project the N most
+/// recently active sessions are kept, judged by transcript and then by the tmp dir itself.
+function likelyRunningSessions(slug, ids, slugDir, live) {
+  const n = live ? live.cwds.filter((c) => projectSlug(c) === slug).length : 0;
+  if (!n) return new Set();
+  const mtime = (p) => { try { return fs.statSync(p).mtimeMs; } catch { return 0; } };
+  return new Set(ids
+    .map((id) => ({ id, at: Math.max(mtime(path.join(live.transcripts, slug, `${id}.jsonl`)), mtime(path.join(slugDir, id))) }))
+    .sort((a, b) => b.at - a.at)
+    .slice(0, n)
+    .map((x) => x.id));
+}
+
 /// Per-session tmp dirs (`<root>/<project-slug>/<session-id>`) whose session has ended.
 /// "Ended" means no session record: SessionEnd deletes it. Expiry is not enough, because
 /// a session idle past the roster TTL is still running and still owns its scratchpad.
-function staleSessionTmp(root, recordIds, nowMs, idleMs = DISK_DEFAULTS.sessionIdleMs) {
+function staleSessionTmp(root, recordIds, nowMs, idleMs = DISK_DEFAULTS.sessionIdleMs, live = null) {
   const out = [];
   let slugs;
   try { slugs = fs.readdirSync(root).filter((n) => n.startsWith('-')); } catch { return []; }
   for (const slug of slugs) {
     let ids;
     try { ids = fs.readdirSync(path.join(root, slug)); } catch { continue; }
+    const running = likelyRunningSessions(slug, ids, path.join(root, slug), live);
     for (const id of ids) {
       const dir = path.join(root, slug, id);
-      if (recordIds.has(id)) continue;
+      if (recordIds.has(id) || running.has(id)) continue;
       try { if (!fs.lstatSync(dir).isDirectory()) continue; } catch { continue; }
       if (touchedSince(dir, nowMs - idleMs)) continue;
       out.push({ dir, why: 'session ended' });
@@ -4094,9 +4132,10 @@ function knownRepos(sessions) {
 }
 
 /// Linked worktrees nobody is using: no live session in them, nothing uncommitted, nothing
-/// that exists on no remote, and no git activity for a week. Reported, never removed: a
-/// worktree is somebody's work, not a cache. Build output left inside one (an agent's
-/// `-derivedDataPath build`) is how a forgotten worktree grows to 10 GB.
+/// that exists on no remote, and no git activity for a day. Removing one loses nothing: the
+/// branch stays, and every commit is on a remote. Subagent worktrees are the usual case, a
+/// full checkout plus node_modules each, left behind by the dozen. A worktree with anything
+/// uncommitted or unpushed is somebody's work and is never listed here.
 /// A live session holds a worktree when it claims a path overlapping it, or when its root is
 /// that worktree or inside it. A root above it does not count: a session in the main checkout
 /// or in ~/Projects is not using every `.worktrees/*` nested beneath it.
@@ -4155,6 +4194,68 @@ function buildOutputDirs(root, depth = 4) {
   return out;
 }
 
+/// Every git checkout up to `depth` levels under the configured `disk.repoRoots`. The activity
+/// log only knows repos a registered session worked in; this finds the rest.
+function reposUnder(roots, depth = 3) {
+  const out = [];
+  const walk = (dir, d) => {
+    if (fs.existsSync(path.join(dir, '.git'))) { out.push(dir); return; }
+    if (d < 1) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.isDirectory() && !e.name.startsWith('.') && e.name !== 'node_modules') walk(path.join(dir, e.name), d - 1);
+    }
+  };
+  for (const r of roots) walk(r, depth);
+  return out;
+}
+
+/// Frame sequences a render left behind (`frames`, `frames-draft-30`, ...). The video is
+/// stitched from them once and the render code can produce them again, yet one project
+/// keeps several sets at a few GB each.
+function staleRenderFrames(roots, busy, nowMs, idleMs = DISK_DEFAULTS.renderIdleMs, depth = 4) {
+  const out = [];
+  const walk = (dir, d) => {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name === 'node_modules' || e.name === '.git') continue;
+      const p = path.join(dir, e.name);
+      if (/^frames(-|$)/.test(e.name)) {
+        // A renderer works from the project folder beside the frames, so a process rooted there holds them.
+        const held = busy.claimed.some((c) => pathsOverlap(p, c)) || busy.roots.some((r) => boundaryPrefix(dir, r));
+        if (!held && !touchedSince(p, nowMs - idleMs)) out.push({ dir: p, why: 'render frames, idle' });
+        continue;
+      }
+      if (d > 1) walk(p, d - 1);
+    }
+  };
+  for (const r of roots) walk(r, depth);
+  return out;
+}
+
+/// Simulator clones Xcode makes for parallel test runs and never deletes. Skipped while any
+/// clone is booted: that is a test run in progress.
+function pruneTestDevices(dir, run = runQuiet) {
+  let count = 0;
+  try { count = fs.readdirSync(dir).filter((n) => /^[0-9A-F-]{36}$/.test(n)).length; } catch { return null; }
+  if (!count) return null;
+  const booted = run('xcrun', ['simctl', '--set', dir, 'list', 'devices', 'booted']);
+  if (booted === null || /\(Booted\)/.test(booted)) return { count, removed: false };
+  return { count, removed: run('xcrun', ['simctl', '--set', dir, 'delete', 'all']) !== null };
+}
+
+function renderFrameRoots() {
+  const env = process.env.AIRCONTROL_RENDER_ROOTS;
+  if (env !== undefined) return env.split(',').filter(Boolean);
+  return diskPathList('renderRoots', [path.join(os.homedir(), 'Videos', 'motion')]);
+}
+
+function testDevicesDir() {
+  return process.env.AIRCONTROL_XCTEST_DEVICES || path.join(os.homedir(), 'Library', 'Developer', 'XCTestDevices');
+}
+
 /// Build output inside linked worktrees that no live session holds or claims, untouched for
 /// the idle window and not tracked by git. Unlike the worktree itself this is a cache: the
 /// next build regenerates it, and one worktree's Xcode build alone runs 5 to 16 GB. The main
@@ -4188,27 +4289,47 @@ function cmdDisk(args, nowMs, deps = {}) {
   const claimed = sessions
     .filter((s) => !isExpired(s, nowMs))
     .flatMap((s) => ((s.claims && s.claims.paths) || []).map(expandUser));
-  const th = diskThresholds();
-  const busy = { claimed, roots: sessions.map((s) => s.worktree).filter(Boolean).map(expandUser) };
-  const repos = deps.repos || knownRepos(sessions);
+  const th = diskThresholds(!!args.pressure);
+  const cwds = deps.liveCwds || liveProcessCwds(deps.run);
+  if (!cwds) {
+    // Without it nothing says which worktrees and scratch dirs a running session is using.
+    console.log('failed\tcannot list running sessions (lsof); nothing removed');
+    process.exitCode = 1;
+    return;
+  }
+  const busy = { claimed, roots: [...sessions.map((s) => s.worktree).filter(Boolean).map(expandUser), ...cwds] };
+  const live = { cwds, transcripts: deps.transcripts || path.join(os.homedir(), '.claude', 'projects') };
+  const repos = deps.repos || [...new Set([...knownRepos(sessions), ...reposUnder(diskPathList('repoRoots', []))])];
+  const renderRoots = deps.renderRoots || renderFrameRoots();
   const stale = [
     ...staleDerivedData(deps.root || derivedDataRoot(), claimed, nowMs, th.buildIdleMs)
       .map((s) => ({ dir: s.dir, label: path.basename(s.dir), why: s.workspace ? `${s.workspace} is gone` : 'no project path, idle' })),
-    ...staleSessionTmp(deps.sessionTmp || sessionTmpRoot(), new Set(sessions.map((s) => s.sessionId)), nowMs, th.sessionIdleMs)
+    ...staleSessionTmp(deps.sessionTmp || sessionTmpRoot(), new Set(sessions.map((s) => s.sessionId)), nowMs, th.sessionIdleMs, live)
       .map((s) => ({ ...s, label: s.dir })),
     ...staleBuildRoots(deps.buildRoots || buildTmpRoots(), claimed, nowMs, th.buildIdleMs)
       .map((s) => ({ ...s, label: s.dir })),
     ...staleLooseFiles(deps.buildRoots || buildTmpRoots(), claimed, nowMs, th.looseFileIdleMs)
       .map((s) => ({ ...s, label: `${s.dir}/*` })),
-    ...worktreeBuildOutput(repos, busy, nowMs, th.worktreeBuildIdleMs, deps.run)
+    ...staleRenderFrames(renderRoots, busy, nowMs, th.renderIdleMs)
       .map((s) => ({ ...s, label: s.dir })),
   ];
   const idle = idleWorktrees(repos, busy, nowMs, th.worktreeIdleMs, deps.run);
-  for (const w of idle) {
-    console.log(`idle worktree\t${humanGB(dirBytes(w.dir, deps.run))}\t${w.dir}\t(${w.branch}, clean and pushed, idle ${w.idleDays}d; remove with \`git -C ${w.top} worktree remove ${w.dir}\`)`);
-  }
-  if (!stale.length) { console.log('nothing stale'); return; }
+  const idleDirs = idle.map((w) => w.dir);
+  // A worktree about to be removed whole takes its build output with it.
+  stale.push(...worktreeBuildOutput(repos, busy, nowMs, th.worktreeBuildIdleMs, deps.run)
+    .filter((s) => !idleDirs.some((w) => boundaryPrefix(w, s.dir)))
+    .map((s) => ({ ...s, label: s.dir })));
+  const git = deps.run || runQuiet;
   let total = 0;
+  for (const w of idle) {
+    const bytes = dirBytes(w.dir, deps.run);
+    const what = `${w.branch}, clean and pushed, idle ${w.idleDays}d`;
+    if (!args.prune) { console.log(`idle worktree\t${humanGB(bytes)}\t${w.dir}\t(${what})`); total += bytes; continue; }
+    // No --force: git refuses when anything is modified or untracked, the last check before it goes.
+    if (git('git', ['-C', w.top, 'worktree', 'remove', w.dir]) === null) { console.log(`failed\t${w.dir}\tgit worktree remove refused`); continue; }
+    total += bytes;
+    console.log(`removed\t${humanGB(bytes)}\t${w.dir}\t(idle worktree: ${what})`);
+  }
   for (const s of stale) {
     const bytes = s.files ? s.bytes : dirBytes(s.dir, deps.run);
     if (args.prune) {
@@ -4220,7 +4341,17 @@ function cmdDisk(args, nowMs, deps = {}) {
     total += bytes;
     console.log(`${args.prune ? 'removed' : 'stale'}\t${humanGB(bytes)}\t${s.label}\t(${s.why})`);
   }
+  const devicesDir = deps.testDevices === undefined ? testDevicesDir() : deps.testDevices;
+  if (devicesDir) {
+    const t = args.prune ? pruneTestDevices(devicesDir, deps.run) : null;
+    if (t && t.removed) console.log(`removed\t${t.count} test simulator clones\t${devicesDir}`);
+    else if (t) console.log(`kept\t${t.count} test simulator clones\t${devicesDir}\t(a test run is using them)`);
+  }
+  if (!stale.length && !idle.length) { console.log('nothing stale'); return; }
   console.log(`${args.prune ? 'reclaimed' : 'reclaimable with --prune'}: ${humanGB(total)}`);
+  // du counts an APFS clone at full size; only the volume's own free space says what came back.
+  const after = args.prune && usage ? diskUsage(deps.volume) : null;
+  if (after) console.log(`reclaimed (df): ${humanGB(Math.max(0, after.free - usage.free))}, now ${humanGB(after.free)} free`);
 }
 
 // --- browsers ---
@@ -5463,6 +5594,7 @@ function main() {
 module.exports = {
   renderDiskLine, diskUsage, staleDerivedData, worktreeBuildOutput, buildOutputDirs, derivedDataWorkspace, cmdDisk, DISK_DEFAULTS,
   staleSessionTmp, staleBuildRoots, staleLooseFiles, touchedSince, idleWorktrees,
+  staleRenderFrames, pruneTestDevices, reposUnder, liveProcessCwds, projectSlug, diskThresholds,
   stripQuotedProse,
   boundaryPrefix, pathsOverlap, isStale, isExpired, holdsClaims, mergeClaims, resolveIdPrefix, isSafeComponent,
   requireLiveSession,
