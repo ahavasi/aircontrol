@@ -4145,13 +4145,17 @@ test('pruneTestDevices deletes clones only when none is booted', () => {
   fs.mkdirSync(path.join(dir, 'B4145617-0E10-4F24-B999-E1B4FCD1DB43'));
   fs.writeFileSync(path.join(dir, 'device_set.plist'), '');
   const calls = [];
-  const idleRun = (file, a) => { calls.push(a.join(' ')); return a.includes('list') ? '== Devices ==\n' : ''; };
+  const idleRun = (file, a) => { calls.push(a.join(' ')); return file === 'pgrep' ? null : a.includes('list') ? '== Devices ==\n' : ''; };
   assert.deepEqual(C.pruneTestDevices(dir, idleRun), { count: 1, removed: true });
   assert.ok(calls.some((c) => c.endsWith('delete all')));
   const busyCalls = [];
-  const busyRun = (file, a) => { busyCalls.push(a.join(' ')); return '    Clone 1 (B4145617) (Booted)\n'; };
+  const busyRun = (file, a) => { busyCalls.push(a.join(' ')); return file === 'pgrep' ? null : '    Clone 1 (B4145617) (Booted)\n'; };
   assert.deepEqual(C.pruneTestDevices(dir, busyRun), { count: 1, removed: false });
   assert.ok(!busyCalls.some((c) => c.includes('delete')));
+  const buildCalls = [];
+  const buildRun = (file, a) => { buildCalls.push(file); return file === 'pgrep' ? '4242\n' : ''; };
+  assert.deepEqual(C.pruneTestDevices(dir, buildRun), { count: 1, removed: false });
+  assert.deepEqual(buildCalls, ['pgrep'], 'a live xcodebuild stops it before simctl is asked anything');
   assert.deepEqual(C.pruneTestDevices(dir, () => null), { count: 1, removed: false });
 });
 

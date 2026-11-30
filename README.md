@@ -125,7 +125,7 @@ died before Xcode recorded it) is taken only after 24 hours idle.
   changed in between. The branch stays. A worktree with uncommitted or unpushed work is never
   listed. Subagent worktrees are the usual case: a full checkout plus `node_modules` each.
 - **Parallel-test simulator clones** (`~/Library/Developer/XCTestDevices`): `--prune` deletes
-  them all unless one is booted, which means a test run is in progress.
+  them all unless an `xcodebuild` is running or a clone is booted: a test run creates its clones shut down and boots them a moment later.
 
 Repos come from the activity log plus every checkout up to three levels under `disk.repoRoots`
 (none by default), so `disk` still finds worktrees when no session ever registered there.

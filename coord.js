@@ -4244,11 +4244,13 @@ function staleRenderFrames(roots, busy, nowMs, idleMs = DISK_DEFAULTS.renderIdle
 }
 
 /// Simulator clones Xcode makes for parallel test runs and never deletes. Skipped while any
-/// clone is booted: that is a test run in progress.
+/// xcodebuild is alive or any clone is booted: a test run creates its clones shut down and
+/// boots them a moment later, so "none booted" alone would delete them out from under it.
 function pruneTestDevices(dir, run = runQuiet) {
   let count = 0;
   try { count = fs.readdirSync(dir).filter((n) => /^[0-9A-F-]{36}$/.test(n)).length; } catch { return null; }
   if (!count) return null;
+  if ((run('pgrep', ['-x', 'xcodebuild']) || '').trim()) return { count, removed: false };
   const booted = run('xcrun', ['simctl', '--set', dir, 'list', 'devices', 'booted']);
   if (booted === null || /\(Booted\)/.test(booted)) return { count, removed: false };
   return { count, removed: run('xcrun', ['simctl', '--set', dir, 'delete', 'all']) !== null };
@@ -4353,7 +4355,7 @@ function cmdDisk(args, nowMs, deps = {}) {
   if (devicesDir) {
     const t = args.prune ? pruneTestDevices(devicesDir, deps.run) : null;
     if (t && t.removed) console.log(`removed\t${t.count} test simulator clones\t${devicesDir}`);
-    else if (t) console.log(`kept\t${t.count} test simulator clones\t${devicesDir}\t(a test run is using them)`);
+    else if (t) console.log(`kept\t${t.count} test simulator clones\t${devicesDir}\t(a build or test run is active)`);
   }
   if (!stale.length && !idle.length) { console.log('nothing stale'); return; }
   console.log(`${args.prune ? 'reclaimed' : 'reclaimable with --prune'}: ${humanGB(total)}`);
