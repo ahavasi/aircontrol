@@ -3847,6 +3847,20 @@ test('staleDerivedData picks only folders whose project is gone and unclaimed', 
   assert.equal(stale.find((s) => s.dir.endsWith('App-escaped')).workspace, '/nonexistent/a&b/App.xcodeproj');
 });
 
+test('a project path that cannot be read is not treated as gone', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-dddenied-'));
+  const locked = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-locked-'));
+  fs.mkdirSync(path.join(locked, 'App.xcodeproj'));
+  fakeDerivedData(root, 'App-denied', path.join(locked, 'App.xcodeproj'));
+  fakeDerivedData(root, 'App-gone', path.join(locked, 'Missing.xcodeproj'));
+  fs.chmodSync(locked, 0o000);
+  try {
+    assert.equal(C.pathIsGone(path.join(locked, 'App.xcodeproj')), false);
+    assert.deepEqual(C.staleDerivedData(root, []).map((s) => path.basename(s.dir)), []);
+  } finally { fs.chmodSync(locked, 0o700); }
+  assert.deepEqual(C.staleDerivedData(root, []).map((s) => path.basename(s.dir)), ['App-gone']);
+});
+
 test('disk --prune removes stale folders and leaves live ones', () => {
   freshDataDir();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'aircontrol-ddprune-'));

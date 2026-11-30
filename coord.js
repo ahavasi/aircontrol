@@ -3947,6 +3947,14 @@ function derivedDataWorkspace(dir) {
   } catch { return null; }
 }
 
+/// True only when the path is known not to exist. A permission error is not that: a launchd
+/// job is denied ~/Documents outright by macOS privacy controls, and reading the denial as
+/// "gone" would delete the DerivedData of every project kept there.
+function pathIsGone(p) {
+  try { fs.statSync(p); return false; }
+  catch (e) { return e.code === 'ENOENT' || e.code === 'ENOTDIR'; }
+}
+
 /// DerivedData folders whose project no longer exists, never one under a path a live session
 /// has claimed. A folder with no WorkspacePath is one still being created mid-build or one
 /// whose build died before Xcode wrote it: it qualifies only after sitting idle. Xcode's
@@ -3965,7 +3973,7 @@ function staleDerivedData(root, claimedPaths = [], nowMs = Date.now(), idleMs = 
       out.push({ dir, workspace: null });
       continue;
     }
-    if (fs.existsSync(workspace)) continue;
+    if (!pathIsGone(workspace)) continue;
     if (claimedPaths.some((p) => pathsOverlap(workspace, p))) continue;
     out.push({ dir, workspace });
   }
@@ -5594,7 +5602,7 @@ function main() {
 module.exports = {
   renderDiskLine, diskUsage, staleDerivedData, worktreeBuildOutput, buildOutputDirs, derivedDataWorkspace, cmdDisk, DISK_DEFAULTS,
   staleSessionTmp, staleBuildRoots, staleLooseFiles, touchedSince, idleWorktrees,
-  staleRenderFrames, pruneTestDevices, reposUnder, liveProcessCwds, projectSlug, diskThresholds,
+  staleRenderFrames, pruneTestDevices, reposUnder, pathIsGone, liveProcessCwds, projectSlug, diskThresholds,
   stripQuotedProse,
   boundaryPrefix, pathsOverlap, isStale, isExpired, holdsClaims, mergeClaims, resolveIdPrefix, isSafeComponent,
   requireLiveSession,
