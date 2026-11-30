@@ -116,13 +116,36 @@ died before Xcode recorded it) is taken only after 24 hours idle.
   files you own, untouched for 7 days, not `*.lock` / `*.pid`, and not a claimed path. One line
   per root with the count and total size.
 
-It also **reports** (never removes) linked git worktrees that nobody is using: no live session
-rooted in them, nothing uncommitted, nothing that exists on no remote, and no git activity for 7 days.
-It checks every repo a session has ever worked in, from the activity log. A forgotten worktree
-is where an agent's in-tree `-derivedDataPath build` quietly grows to 10 GB; the line prints its
-size and the `git worktree remove` command, and session-cleanup is where it normally goes.
+- **Render frames**: `frames` and `frames-*` folders up to four levels under `disk.renderRoots`
+  (default `~/Videos/motion`), untouched for 3 days and with no running process rooted in the
+  project folder beside them. Sources and finished videos never match.
+- **Linked git worktrees nobody is using**: no live session rooted in them, nothing uncommitted,
+  nothing that exists on no remote, and no git activity for 24 hours. `disk` lists them;
+  `disk --prune` runs `git worktree remove` without `--force`, so git itself refuses if anything
+  changed in between. The branch stays. A worktree with uncommitted or unpushed work is never
+  listed. Subagent worktrees are the usual case: a full checkout plus `node_modules` each.
+- **Parallel-test simulator clones** (`~/Library/Developer/XCTestDevices`): `--prune` deletes
+  them all unless an `xcodebuild` is running or a clone is booted: a test run creates its clones shut down and boots them a moment later.
 
-All windows are overridable: `{ "disk": { "sessionIdleMs": 3600000, "buildIdleMs": 86400000, "looseFileIdleMs": 604800000, "worktreeIdleMs": 604800000, "worktreeBuildIdleMs": 21600000 } }`.
+Repos come from the activity log plus every checkout up to three levels under `disk.repoRoots`
+(none by default), so `disk` still finds worktrees when no session ever registered there.
+
+**Liveness without hooks.** Besides session records and claims, `disk` reads the working
+directory of every running `claude`, `codex` and `xcodebuild` process (`lsof`). A worktree or
+render project with a process rooted in it is held, and under each project's tmp slug the N
+most recently active session dirs are kept for N running processes. So `disk --prune` is safe
+to run from launchd on a machine where the hooks are not installed. If `lsof` cannot run,
+`--prune` removes nothing and exits 1.
+
+**`disk --prune --pressure`** is for a disk that is already low: it shrinks the idle windows to
+15 minutes for ended sessions' tmp dirs, 2 hours for unowned build output and 1 hour for
+worktree build output. Held and claimed paths stay protected, and worktree removal keeps its
+full window.
+
+`du` counts an APFS clone at full size, so after a prune `disk` also prints
+`reclaimed (df):`, the change in the volume's own free space. Trust that number.
+
+All windows are overridable: `{ "disk": { "sessionIdleMs": 3600000, "buildIdleMs": 86400000, "looseFileIdleMs": 604800000, "worktreeIdleMs": 86400000, "worktreeBuildIdleMs": 21600000, "renderIdleMs": 259200000, "repoRoots": ["~/Projects"], "renderRoots": ["~/Videos/motion"] } }`.
 
 Naming the offender isn't the same as fixing it, so the line pairs it with a general,
 offender-keyed remediation (`remediationHint`, also appended to `retro`'s ranked list) —
@@ -319,7 +342,7 @@ What differs from the other two:
 | `ledger <add\|list\|show\|take\|drop\|note\|block\|unblock\|done> [--repo .\|all\|path] [--priority low\|normal\|high\|urgent] [--depends-on id1,id2] [--notes]` | Track open work across every repo on the machine. `list` prints titles and pointers; `--notes` or `show <id>` for the notes |
 | `handoff --session <me> --to <them> [--ledger-id id] [--note "…"]` | Transfer in-progress work: ledger ownership, claims, and a context note move to the recipient |
 | `worktrees [--others] [--session id]` | Which worktrees live sessions are sitting in |
-| `disk [--prune]` | Free space, plus build output and session tmp dirs nothing owns any more (deleted worktrees' DerivedData, ended sessions' `/tmp` dirs, idle `/tmp` builds); `--prune` removes them |
+| `disk [--prune] [--pressure]` | Free space, plus build output and session tmp dirs nothing owns any more (deleted worktrees' DerivedData, ended sessions' `/tmp` dirs, idle `/tmp` builds); `--prune` removes them |
 | `browsers [--kill-mine]` | Classify browser-MCP processes by session; reap only your own |
 | `retro [--session name\|id] [--file path] [--top N]` | Where this session's tokens actually went; a live session by name, a Claude transcript id, or a Codex rollout id |
 | `log [--date YYYY-MM-DD] [--days N] [--session name\|id] [--repo path\|.] [--json]` | Per-day history of what every session did |
